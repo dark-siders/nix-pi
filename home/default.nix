@@ -3,7 +3,7 @@
 {
   home.username = "darkside";
   home.homeDirectory = "/home/darkside";
-  home.stateVersion = "25.11";
+  home.stateVersion = "26.11";
 
   # --- Минималистичный консольный профиль -------------------------------
   programs.zsh = {
@@ -49,6 +49,9 @@
     bat
     fzf
     htop
-    fastfetch
+    # fastfetch в 26.11 жёстко тянет efl -> ghostscript и
+    # imagemagick -> libultrahdr, которые не собираются под armv7l
+    # (GCC 16 / кросс-сборка). Вернуть, когда починят в nixpkgs.
+    # fastfetch
   ];
 }

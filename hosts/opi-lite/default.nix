@@ -7,6 +7,7 @@
     ./modules/memory.nix
     ./modules/network.nix
     ./modules/system.nix
+    ./modules/workarounds.nix
   ];
 
   # Имя машины, видимое по DHCP/SSH.
@@ -24,5 +25,11 @@
   i18n.defaultLocale = "C.UTF-8";
   time.timeZone = "Europe/Moscow";
 
-  system.stateVersion = "25.11";
+  system.stateVersion = "26.11";
+
+  # В NixOS 26.11 nixos-generate-config безусловно тянет bcachefs-tools
+  # -> rust-bindgen -> clang -> compiler-rt, а compiler-rt для armv7l
+  # не собирается (ошибка ассемблера GCC 16 в divdf3.S). На готовой
+  # плате утилита не нужна: конфигурация задаётся декларативно.
+  system.tools.nixos-generate-config.enable = false;
 }

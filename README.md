@@ -21,15 +21,18 @@
 
 ## Что внутри
 
-- стабильная ветка `nixos-25.11` и соответствующий `home-manager/release-25.11`;
-- U-Boot из апстримного `orangepi_lite_defconfig` (SPL без TF-A, как положено для H3);
+- стабильная ветка `nixos-26.11` и соответствующий `home-manager/release-26.11`;
+- U-Boot 2026.10 из апстримного `orangepi_lite_defconfig` (SPL без TF-A, как положено для H3)
+  с увеличенным окном под сжатое ядро — 24 МиБ вместо стандартных 16 МиБ;
 - `extlinux.conf` и DTB `sun8i-h3-orangepi-lite.dtb` в образе;
-- ядро `linuxPackages_6_12`, консоль `ttyS0,115200` и `tty1`, ZFS отключён;
+- ядро `linuxPackages_6_12` (6.12.120), консоль `ttyS0,115200` и `tty1`, ZFS отключён;
 - zram (zstd, 100 % ОЗУ) и дисковый swap `/var/lib/swapfile` (1024 МБ);
 - еженедельный GC Nix (`--delete-older-than 3d`) и автооптимизация стора;
 - DHCP через `systemd-networkd` на всех `en*`/`eth*` интерфейсах;
 - пользователь из `flake.nix` с passwordless `sudo`, SSH-ключом и OpenSSH без пароля;
-- минимальный консольный профиль Home Manager: zsh, tmux, vim, git, curl, bat, fzf, htop/btop.
+- минимальный консольный профиль Home Manager: zsh, tmux, vim, git, curl, bat, fzf, htop/btop;
+- `nixos-generate-config` отключён: в 26.11 он тянет `bcachefs-tools` → `rust-bindgen` → `clang`,
+  а `compiler-rt` для armv7l не собирается.
 
 ## 1. Особенности сборки
 
@@ -54,7 +57,9 @@ nix build .#packages.x86_64-linux.sd-image
 ls -lh result/sd-image/
 ```
 
-Nix положит сжатый файл `*.img.zst` в `result/sd-image/`.
+Nix положит сжатый файл `*.img.zst` в `result/sd-image/`. Сжатый образ — около 470 МиБ,
+распакованный — около 2,4 ГБ. Оба файла в корне собраны из этой же конфигурации
+и содержат U-Boot 2026.10 с исправленной раскладкой памяти.
 
 Файлы `*.img` и `*.img.zst` в корне репозитория **не попадают в git** (они
 перечислены в `.gitignore`) и существуют только в рабочей копии автора. Если вы
@@ -90,6 +95,8 @@ zstd -dc nix-pi-lite.img.zst | \
 
 ⚠️ Укажите **весь диск** (`/dev/sdX`), а не раздел (`/dev/sdX1`). Все данные на карте будут удалены.
 При первом запуске корневой раздел автоматически расширится на всю карту.
+
+SPL/U-Boot уже записан в зазор 8 КБ от начала образа, отдельно его прошивать не нужно.
 
 ## 4. Первый запуск и доступ
 
@@ -131,7 +138,41 @@ nixos-rebuild switch --sudo \
 
 Вместо IP можно использовать имя хоста, если оно резолвится в вашей сети.
 
-## Проверка конфигурации
+## 6. Заметки по загрузке и 26.11
+
+Текущее состояние: плата загружается в 26.11 (ядро 6.12.120, генерация 3),
+загрузчик на SD — U-Boot 2026.10 с исправленной раскладкой памяти.
+
+- `nixos-rebuild switch --target-host` обновляет `/boot` и `extlinux.conf`,
+  но **не перезаписывает U-Boot** в зазоре перед первым разделом SD-карты.
+  Самый безопасный способ — перезаписать карту свежим `nix-pi-lite.img`.
+  Если нужно заменить только загрузчик на уже работающей плате:
+
+  ```sh
+  scp /nix/store/<hash>-uboot-orangepi_lite_defconfig-armv7l-unknown-linux-gnueabihf-2026.10/u-boot-sunxi-with-spl.bin \
+    darkside@192.168.88.20:/tmp/u-boot.bin
+  ssh darkside@192.168.88.20 \
+    'sudo dd if=/tmp/u-boot.bin of=/dev/mmcblk0 bs=1024 seek=8 conv=notrunc && sync'
+  ```
+
+  Перед ручной записью проверьте имя диска через `lsblk` — SD-устройство
+  может быть как `/dev/mmcblk0`, так и `/dev/mmcblk1`. Корень монтируется
+  по метке `NIXOS_SD`, поэтому смена имени системе не мешает, но для `dd`
+  используйте актуальное имя.
+
+- В стандартной разметке U-Boot для sunxi (256+ МиБ ОЗУ) под сжатое ядро
+  отведено 16 МиБ (`kernel_addr_r=0x42000000`, `fdt_addr_r=0x43000000`).
+  Ядро 6.12.x в 26.11 превышает этот лимит: U-Boot затирает хвост zImage
+  при загрузке FDT, `booti` падает, а `sysboot` молча пробует следующую
+  запись меню и уходит в предыдущее поколение. В `hosts/opi-lite/uboot.nix`
+  окно под ядро увеличено до 24 МиБ, FDT/initrd сдвинуты выше.
+
+- На минимальной конфигурации под armv7l есть обходы в
+  `hosts/opi-lite/modules/workarounds.nix` (например, `libmad` для CMake 4),
+  а `fastfetch` в `home/default.nix` закомментирован из-за проблемной
+  цепочки `efl → ghostscript`/`imagemagick → libultrahdr` при кросс-сборке.
+
+## 7. Проверка конфигурации
 
 ```sh
 nix flake check --no-build

@@ -169,10 +169,10 @@ networking.hostName = "ivan-pi";
 В `flake.nix`:
 
 ```nix
-nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
 home-manager = {
-  url = "github:nix-community/home-manager/release-25.11";
+  url = "github:nix-community/home-manager/release-26.11";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -183,23 +183,44 @@ home-manager = {
 - номер `nixos-XX.YY` и `release-XX.YY` должен совпадать;
 - после смены версий выполните `nix flake update`;
 - `system.stateVersion` в `hosts/opi-lite/default.nix` и
-  `home.stateVersion` в `home/default.nix` обычно задают при первой установке;
-  менять их при апгрейде следует осознанно.
+  `home.stateVersion` в `home/default.nix` сейчас равны `"26.11"`;
+  при первой установке их задают под используемую версию и меняют при
+  апгрейде осознанно.
 
 ### 2.6. Что менять не нужно
 
 Для этой же платы Orange Pi Lite v1.1 (H3) не трогайте:
 
-- `hosts/opi-lite/hardware.nix` — ядро 6.12, DTB
+- `hosts/opi-lite/hardware.nix` — ядро 6.12 (6.12.120), DTB
   `sun8i-h3-orangepi-lite.dtb`, консоли `ttyS0` и `tty1`;
-- `hosts/opi-lite/uboot.nix` — `orangepi_lite_defconfig`;
+- `hosts/opi-lite/uboot.nix` — `orangepi_lite_defconfig` и патч раскладки
+  памяти (24 МиБ под сжатое ядро): это важно для загрузки 26.11;
 - `hosts/opi-lite/sd-image.nix` — SPL в 8 КБ, FAT 64 МБ, отключение
-  firmware Raspberry Pi;
+  firmware Raspberry Pi и список ФС `ext4`/`vfat`;
 - `hosts/opi-lite/modules/network.nix` — DHCP через `systemd-networkd`;
-- `hosts/opi-lite/modules/memory.nix` — zram, swap и GC.
+- `hosts/opi-lite/modules/memory.nix` — zram, swap и GC;
+- `hosts/opi-lite/default.nix` — `system.stateVersion` и отключённый
+  `nixos-generate-config`;
+- `home/default.nix` — `home.stateVersion` и закомментированный `fastfetch`.
 
 Если плата другая, меняются DTB, defconfig U-Boot и, возможно, тип образа —
 это отдельная задача.
+
+### 2.7. Обходы сборки под 26.11
+
+Эти правки нужны только потому, что часть пакетов 26.11 не собирается
+кросс-компиляцией под 32-битный armv7l. Удалять их без проверки не стоит.
+
+| Где | Что сделано | Почему |
+|---|---|---|
+| `hosts/opi-lite/default.nix` | `system.tools.nixos-generate-config.enable = false;` | `nixos-generate-config` тянет `bcachefs-tools` → `rust-bindgen` → `clang` → `compiler-rt`, а `compiler-rt` под armv7l падает в ассемблере GCC 16 |
+| `hosts/opi-lite/modules/workarounds.nix` | оверлей с заменой `if(ASO and FALSE)` на `if(ASO AND FALSE)` | `libmad 0.16.5` не проходит проверки CMake 4 |
+| `home/default.nix` | `fastfetch` закомментирован | `fastfetch` жёстко тянет `efl → ghostscript` и `imagemagick → libultrahdr`; оба не собираются под armv7l/GCC 16 |
+| `hosts/opi-lite/uboot.nix` | `FDT_ADDR_R` и соседние адреса сдвинуты, ядру отведено 24 МиБ | ядро 6.12.120 больше 16 МиБ, стандартный `fdt_addr_r=0x43000000` перекрывает хвост zImage |
+| `hosts/opi-lite/sd-image.nix` | `boot.supportedFilesystems = lib.mkForce [ "ext4" "vfat" ];` | `profiles/base.nix` включает xfs, а `xfsprogs 7.2.1` не собирается под 32-битный armv7l |
+
+После исправлений в nixpkgs соответствующие обходы можно убрать, но только
+после успешной полной сборки `nixosConfigurations.opi-lite.config.system.build.toplevel`.
 
 ---
 
@@ -251,8 +272,7 @@ ls -lh nix-pi-lite.img
 nix shell nixpkgs#zstd --command zstd -dc "$IMG" > nix-pi-lite.img
 ```
 
-Получится файл примерно 2,3 ГБ с двумя разделами: FAT32 64 МБ и ext4
-примерно 2,2 ГБ.
+Получится файл примерно 2,4 ГБ с двумя разделами: FAT32 64 МБ и ext4.
 
 Файлы `*.img` и `*.img.zst` в корне репозитория перечислены в `.gitignore` и
 **не версионируются**. После клонирования репозитория готовых образов там не
@@ -291,6 +311,11 @@ ssh ivan@ivan-pi
 
 Адрес платы можно узнать у DHCP-сервера или подключив UART/HDMI.
 
+Имя SD-устройства может отличаться между загрузками: карта видна как
+`/dev/mmcblk0` или `/dev/mmcblk1`. Корень монтируется по метке `NIXOS_SD`,
+поэтому на работу системы это не влияет, но перед ручным `dd` сверяйтесь
+с выводом `lsblk`.
+
 ---
 
 ## 6. Обновление системы по сети
@@ -313,6 +338,28 @@ nixos-rebuild switch --sudo \
 ssh ivan@192.168.88.20 'sudo reboot'
 ```
 
+Важно: `nixos-rebuild switch --target-host` обновляет `/boot` и
+`extlinux.conf`, но **не пишет U-Boot в зазор перед первым разделом** SD-карты.
+Если менялся `hosts/opi-lite/uboot.nix`, перезапишите карту свежим
+`nix-pi-lite.img` или залейте новый `u-boot-sunxi-with-spl.bin` вручную:
+
+```sh
+scp /nix/store/<hash>-uboot-orangepi_lite_defconfig-armv7l-unknown-linux-gnueabihf-2026.10/u-boot-sunxi-with-spl.bin \
+  ivan@192.168.88.20:/tmp/u-boot.bin
+ssh ivan@192.168.88.20 \
+  'sudo dd if=/tmp/u-boot.bin of=/dev/mmcblk0 bs=1024 seek=8 conv=notrunc && sync'
+```
+
+После ребута проверьте, что плата действительно ушла в новую генерацию:
+
+```sh
+ssh ivan@192.168.88.20 \
+  'uname -r; nixos-version; readlink -f /run/current-system; systemctl --failed --no-legend'
+```
+
+Ожидаемо: ядро `6.12.120`, версия `26.11...`, путь `/run/current-system`
+с именем `...-26.11...` и пустой список failed-юнитов.
+
 ---
 
 ## 7. Частые ошибки
@@ -324,6 +371,15 @@ ssh ivan@192.168.88.20 'sudo reboot'
 | `ssh: connect to host localhost port 22: Connection refused` | лишний `--build-host localhost` |
 | `platform mismatch armv7l/x86_64` | конфигурация собирается не как кросс; проверьте `hostPlatform` и `buildPlatform` в `flake.nix` |
 | плата не загружается | проверьте DTB в `hardware.nix` и SPL в начале карты |
+| сборка падает на `compiler-rt`/`rust-bindgen` | включён `nixos-generate-config`; в этой конфигурации он отключён |
+| `libmad`: `Unknown arguments specified` | патч `libmad` в `modules/workarounds.nix` не применён (CMake 4) |
+| сборка падает на `efl`, `ghostscript` или `libultrahdr` | включён `fastfetch`; в консольном профиле он закомментирован |
+| сборка образа падает на `xfsprogs`: `conflicting types for libxfs_trans_mod_sb` | `xfsprogs 7.2.1` не собирается под armv7l; проверьте `boot.supportedFilesystems` в `sd-image.nix` |
+| после ребута грузится предыдущая генерация, хотя `DEFAULT nixos-default` | старый U-Boot с окном 16 МиБ под ядро: zImage 6.12.120 перекрывает `fdt_addr_r`, `sysboot` молча уходит к следующей записи. Нужна исправленная раскладка из `uboot.nix` и новая прошивка загрузчика |
+| `nixos-rebuild` завершился `EXIT=4`, в логе `Failed to reload user unit dbus-broker.service` | побочный эффект перезапуска пользовательских юнитов во время switch; проверьте состояние после ребута через `systemctl --failed` |
+
+Если плата не стартует после замены U-Boot, распакованный образ всегда можно
+записать заново: SPL и U-Boot уже находятся в зазоре 8 КБ от начала карты.
 
 ---
 
@@ -332,4 +388,5 @@ ssh ivan@192.168.88.20 'sudo reboot'
 - софт ставится только через конфигурацию, не через `nix-env` или `nix profile`;
 - только стабильные ветки NixOS и Home Manager;
 - после правок выполнять `git add .`;
+- после изменения ядра или загрузчика — ребут и проверка генерации;
 - коммит создавать только по явной просьбе.

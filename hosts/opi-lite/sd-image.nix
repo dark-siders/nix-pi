@@ -9,6 +9,12 @@ in
   # прошивки Raspberry Pi — на H3 они не нужны.
   hardware.enableAllHardware = lib.mkForce false;
 
+  # sd-image-armv7l-multiplatform импортирует profiles/base.nix, который
+  # включает поддержку xfs и тянет xfsprogs. xfsprogs 7.2.1 не собирается
+  # под 32-битный armv7l (конфликт long/int64_t), а на этой плате xfs не
+  # нужен. Оставляем только ФС, которые реально используются образом.
+  boot.supportedFilesystems = lib.mkForce [ "ext4" "vfat" ];
+
   sdImage = {
     firmwareSize = 64;
     compressImage = true;
